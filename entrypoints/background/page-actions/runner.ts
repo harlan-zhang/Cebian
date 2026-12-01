@@ -116,7 +116,8 @@ export async function runPageActionStream(
         },
       ],
     },
-    { apiKey, signal: handlers.signal },
+    // 每次动作一个随机会话标识：OpenCode Go 缺 x-opencode-session 直接 400（#105）
+    { apiKey, signal: handlers.signal, sessionId: crypto.randomUUID() },
   );
 
   let output = '';
@@ -190,6 +191,7 @@ export async function materializeHandoff(
   const now = Date.now();
   const userMsg: UserMessage = {
     role: 'user',
+    // 原文存成字符串 content：界面只从数组形式的信封里读引用，页面文字伪装不出引用（#70）
     content: req.text,
     timestamp: now,
   };
