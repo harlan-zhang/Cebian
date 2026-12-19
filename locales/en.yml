@@ -6,6 +6,7 @@
 extName: "Cebian · Open-Source AI Side Panel Agent"
 extDescription: "Side panel AI agent. BYO key (OpenAI/Anthropic/Google), no account. Element picker, MCP tools, skills. AGPL-3.0, local-first."
 actionTitle: "Open Cebian sidebar"
+commandSummarizePage: "Summarize the current page in a new chat"
 
 # ─── Common (reused across the UI) ───
 common:
@@ -23,6 +24,23 @@ common:
     older: "Older"
     pinned: "Pinned"
     archived: "Archived"
+  # Keyword search across chats in the history panel (issue #101)
+  historySearch:
+    placeholder: "Search chats…"
+    clear: "Clear search"
+    searching: "Searching…"
+    failed: "Search failed. Try again."
+    results: "Search results"
+    # $1 = search keywords
+    noResults: "No messages contain \"$1\""
+    # $1 = number of further matching messages in this chat
+    moreMatches:
+      1: "1 more match"
+      n: "$1 more matches"
+    # $1 = maximum number of chats shown
+    limited: "Showing the $1 most recent matching chats"
+    userMessage: "Your message"
+    assistantMessage: "AI reply"
   toggleTheme: "Toggle theme"
   settings: "Settings"
   back: "Back"
@@ -140,9 +158,15 @@ pageActions:
     # $1 = the error thrown by the script
     transformFailed: "Post-process script failed, showing the original output — $1"
     empty: "No output."
+  summarizePage:
+    menuTitle: "Summarize this page with Cebian"
+    defaultPrompt: "Read the current page and summarize its key points concisely."
 
 # ─── Settings hub ───
 settings:
+  grantCleanup:
+    retry: "Retry cleanup"
+    done: "Old permissions cleared"
   nav:
     aria: "Settings navigation"
     providers: "AI providers"
@@ -236,6 +260,9 @@ settings:
       promptHint: "Tells the model what to do with the selected text. Type $1 to insert a variable."
       # $1 / $2 = template variable names, rendered literally as {{name}}
       promptPlaceholder: "e.g. Extract the key points from $1 and reply in $2."
+      modelAndThinking: "Model and thinking"
+      modelHint: "Follows the toolbar settings by default. If the chosen model becomes unavailable, the toolbar model is used, then the conversation model."
+      followToolbar: "Follow toolbar settings"
       pages: "Where it applies"
       transform: "Post-process script (optional)"
       transformHint: "JavaScript for post-processing the completed output. Define a function named transform(text, vars) that returns the string to display. vars provides the same environment variables as prompt templates: selected_text, context, page_url, page_title, date, ui_language. If the script fails, the original output is displayed unchanged."
@@ -252,9 +279,18 @@ settings:
         below: "Below the selection"
         hint: "If there isn't room on that side, it appears on the other side."
     model:
-      label: "Toolbar model"
-      hint: "The model used by all toolbar actions. A fast, low-cost model is usually enough. Defaults to the conversation model."
+      label: "Toolbar model and thinking"
+      hint: "The model and thinking level used by toolbar actions. A fast, low-cost model is usually enough. The model defaults to the conversation model, and no thinking level is set by default. Each action can override both."
       followMain: "Same as conversation model"
+      thinkingUnset: "Not set (default)"
+    shortcut:
+      title: "Summarize page shortcut"
+      hint: "Press the shortcut, or right-click a page and choose “Summarize this page with Cebian”, to open the sidebar and summarize the page in a new chat."
+      binding: "Shortcut"
+      unset: "Not set"
+      change: "Change shortcut"
+      prompt: "Prompt"
+      promptHint: "Sent as the first message of the new chat, with the summarized page attached as a source tag. Leave empty to use the default prompt."
   appearance:
     title: "Appearance"
     language:
@@ -320,6 +356,9 @@ settings:
       hint: "What Enter does while the agent is working. Queue sends your message after the current task finishes; Steer adds it to the current task as soon as the current step finishes. Shift+Ctrl+Enter (Shift+⌘+Enter on Mac) does the other one."
       queue: "Queue"
       steer: "Steer"
+    citations:
+      label: "Cite page text"
+      hint: "When summarizing or quoting a web page, the AI adds numbered citations after its points. Click one to jump to and highlight the original text on the page."
     search:
       title: "Web search"
       hint: "Set the order in which search engines are tried; the first enabled engine is preferred. The AI may pick another engine first based on its best-for hint. When a search is blocked, returns nothing, or fails, Cebian tries the remaining enabled engines in order."
@@ -546,6 +585,8 @@ settings:
       mergeHint: "Add and update only; never deletes local data"
       replace: "Replace"
       replaceHint: "Wipe the selected categories first, then restore exactly as in the backup"
+      # Shown when chat history is selected for restore (issue #101)
+      sessionsStopHint: "Restoring stops any reply in progress in the affected chats and pauses their queued messages."
       catSessions: "Chat sessions"
       catSettings: "General settings"
       catSkillsPrompts: "Skills & prompts"
@@ -560,6 +601,10 @@ settings:
       invalidFile: "This file is not a valid Cebian backup"
       incompatible: "This backup was created by a newer version of Cebian and cannot be restored"
       corrupt: "This backup is damaged or incomplete and can't be restored"
+      grantRevokeFailed: "Couldn't revoke the affected skills' permissions, so nothing was changed. Try again later, or reopen Settings and retry"
+      grantCleanupFailed: "The backup was restored, but clearing the affected skills' old permissions failed. Click Retry cleanup; there's no need to restore again"
+      # $1 = skipped summary, e.g. "Sessions 3 · Files 5"
+      grantCleanupFailedPartial: "The backup was partially restored (skipped $1), but clearing the affected skills' old permissions failed. Click Retry cleanup; there's no need to restore again"
       passwordRequired: "This backup is encrypted; enter its password"
       success: "Restore complete"
       failed: "Restore failed"
@@ -762,6 +807,15 @@ chat:
     recordingHarFailed: "HAR not saved"
     recordingHarDownload: "Download HAR (full network log)"
     recordingHarOpen: "Open HAR (full network log)"
+    # Source chip on a "Summarize this page" message (#95); $1 = page title or domain
+    goToPage: "Go to page: $1"
+    # Source caption of a quote taken from this chat (#103)
+    fromConversation: "From this chat"
+  # Toolbar shown when selecting text in chat messages (#103)
+  selection:
+    toolbar: "Selected text actions"
+    quote: "Quote"
+    quoteBusy: "The input is busy — try quoting again in a moment"
   recorder:
     start: "Start recording"
     stop: "Stop recording (will attach to next message)"
@@ -798,6 +852,7 @@ chat:
       pageExecuteJs: "Run scripts in your web pages — read and change page content, and act through your logged-in sessions"
       vfsRead: "Read files in this skill's own workspace folder"
       vfsWrite: "Read and write files in this skill's own workspace folder"
+      vfsData: "Read and write this skill's own persistent data folder (shared across conversations)"
       bgFetchAny: "Make network requests to any website in the background, bypassing cross-origin limits"
       # $1 = match pattern (host scope)
       bgFetchPattern: "Make background network requests to $1, bypassing cross-origin limits"
@@ -863,6 +918,8 @@ chat:
     nextBranch: "Next version"
     # Tooltip/aria-label for the fork button on a turn-closing assistant reply (issue #60).
     fork: "Fork"
+    # aria-label of a citation badge in an assistant reply (issue #109). $1 = the quoted page text, $2 = the page's host name
+    citation: "Jump to the cited text on $2: $1"
   contextUsage:
     # Accessible name / tooltip on the ring next to the composer. $1 = percent used.
     label: "Context used: $1%"
@@ -882,6 +939,9 @@ chat:
     droppedDivider: "Earlier context dropped (could not be summarized)"
     # Bottom status bar shown while the compaction LLM call is in flight.
     status: "Compacting context…"
+  restoreWait:
+    # Shown in place of the thinking indicator while a send / retry / edit waits for a backup restore to finish (issue #101)
+    status: "Waiting for the backup restore to finish…"
   session:
     loading: "Loading session…"
     modelError: "Model returned an error"
@@ -915,6 +975,8 @@ chat:
     exampleTabsTitle: "Organize my tabs"
     exampleTabsPrompt: "Take a look at the tabs I currently have open, group them by topic, and point out any duplicate pages I can close."
     scrollToBottom: "Jump to latest"
+    prevTurn: "Previous question"
+    nextTurn: "Next question"
 
 # ─── Provider sub-components (OAuth / API Key / custom) ───
 provider:
@@ -969,10 +1031,23 @@ provider:
     contextWindowPlaceholder: "128000 (default)"
     maxTokens: "Max output"
     maxTokensPlaceholder: "0 (unlimited)"
+    # $1 = token count used when the field is left blank
+    tokenDefaultPlaceholder: "$1 (default)"
     tokensHint: "Blank uses defaults · context window sets when history is compacted, not a hard limit"
     toolCalling: "Tool calling"
     toolCallingHint: "Turn off for chat-only models without function calling support: requests then carry no tools and the model can only chat"
     noTools: "No tools"
+    thinkingFormat: "Thinking parameter format"
+    thinkingFormatAuto: "Auto (by base URL)"
+    thinkingFormatOpenai: "OpenAI reasoning_effort (Ollama, vLLM, etc.)"
+    thinkingFormatDeepseek: "DeepSeek"
+    thinkingFormatQwen: "Qwen · DashScope"
+    thinkingFormatQwenChatTemplate: "Qwen chat template (Qwen on vLLM / SGLang)"
+    thinkingFormatOpenrouter: "OpenRouter"
+    thinkingFormatHint: "Decides how requests turn thinking on and off. Auto detects the format from the base URL; pick one explicitly if turning thinking off has no effect."
+    offReasoningEffort: "Value sent when thinking is off"
+    offReasoningEffortPlaceholder: "Blank: don't send"
+    sendReasoningEffort: "Also send thinking depth (reasoning_effort)"
     manualModelPlaceholder: "Manual Model ID"
     addManual: "Add model manually"
     advanced: "Advanced"
@@ -989,6 +1064,24 @@ provider:
       count: "$1 of $2 selected"
       empty: "The provider returned no models. You can add them manually."
       noMatch: "No matching models"
+  # Extra models for built-in API Key providers: models the built-in list doesn't include yet (issue #68)
+  extraModels:
+    # $1 = number of extra models
+    title: "Extra models ($1)"
+    hint: "Add models this provider already offers but the built-in list doesn't include yet. Requests use the format of the reference model you pick."
+    reference: "Reference model for new models"
+    referenceShort: "Reference"
+    # $1 = model id
+    referenceFor: "Reference model for $1"
+    referenceHint: "Models you add manually or fetch use this model's request format. You can change it per model later."
+    chooseReference: "Choose a reference model"
+    # $1 = id of the reference model that is no longer in the built-in list
+    referenceMissing: "Reference model $1 is no longer available. Choose another one to keep using this model."
+    included: "Already included"
+    shadowed: "The built-in list now includes this model, so this entry no longer applies."
+    # $1 = model id
+    alreadyIncluded: "$1 is already in the built-in model list"
+    fetchNeedsKey: "Save an API Key above to fetch the provider's model list."
 
 # ─── Tool runtime labels (shown in ToolCard) ───
 tools:
@@ -1177,13 +1270,21 @@ errors:
     invalid: "Not a valid match pattern."
     duplicate: "This pattern is already in the list."
   modelUnavailable: "The selected model is no longer available. Pick another one."
+  # Chats or pending chat changes could not finish in time before restoring, so the restore was cancelled before writing anything (issue #101)
+  restoreStopTimeout: "Some chats did not stop in time. The restore was cancelled and nothing was changed. Try again in a moment."
+  # A restore went quiet for too long (its page closed or stalled), so the chats were unlocked and its late steps are refused (issue #101)
+  restoreExpired: "The restore timed out. Please start it again."
   # Manual context compaction failed (issue #85)
   compactionUnavailable: "Could not compact the context: the model has no usable credentials. Check your provider settings."
   compactionFailed: "Could not compact the context. The conversation is unchanged. Try again later."
   pageActionGone: "This action no longer exists."
   pageActionSaveFailed: "Could not save the action."
+  summaryPromptSaveFailed: "Could not save the summary prompt. Try again."
+  extraModelsSaveFailed: "Couldn't save extra models. Please try again."
   compactionSettingsSaveFailed: "Could not save the compaction settings. Try again."
   followUpSettingSaveFailed: "Could not save the \"Sending while a task runs\" setting. Try again."
+  citationNotFound: "Couldn't find the cited text on this page. The page may have changed."
+  citationSettingSaveFailed: "Could not save the \"Cite page text\" setting. Try again."
   queuedMessageGone: "This message is no longer in the queue — it may have been sent or removed in another window."
   appearanceSaveFailed: "Could not save the appearance settings. Try again."
   languageSwitchFailed: "Could not switch the language. Try again."
@@ -1237,3 +1338,5 @@ errors:
     # $1 = skill name
     reservedName: "Skill name is reserved: $1"
     parseFrontmatter: "Failed to parse SKILL.md frontmatter."
+    grantRevokeFailed: "Couldn't revoke the existing permissions of skills with the same name, so nothing was imported. Try again later."
+    grantCleanupFailed: "The skills were imported, but clearing their old permissions failed. Click Retry cleanup; there's no need to import again."

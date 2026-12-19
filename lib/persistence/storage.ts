@@ -44,6 +44,17 @@ export interface ModelIdentity {
 
 // ─── Custom providers (OpenAI-compatible) ───
 
+/**
+ * 自定义模型开关思考时的请求参数格式，取值与 pi-ai `OpenAICompletionsCompat.thinkingFormat`
+ * 的同名项一致（这里只开放适合第三方 OpenAI 兼容端点的几种）：
+ * - `openai`：`reasoning_effort`（Ollama、vLLM、LM Studio 等）
+ * - `deepseek`：`thinking: { type: "enabled" | "disabled" }`
+ * - `qwen`：`enable_thinking`（DashScope 等）
+ * - `qwen-chat-template`：`chat_template_kwargs.enable_thinking`（vLLM / SGLang 部署的 Qwen）
+ * - `openrouter`：`reasoning: { effort }`
+ */
+type ThinkingFormat = 'openai' | 'deepseek' | 'qwen' | 'qwen-chat-template' | 'openrouter';
+
 export interface CustomModelDef {
   modelId: string;
   name: string;
@@ -55,9 +66,40 @@ export interface CustomModelDef {
    * 请求便不携带工具（#83）。关闭时才写入这个字段，打开时删掉，老数据与新拉取的模型都按支持处理。
    */
   toolCalling?: boolean;
+  /**
+   * 思考参数格式，只在 `reasoning` 打开时生效。缺省 = 按服务地址自动识别（pi-ai 的检测；
+   * 未知地址落到 openai 格式）。第三方托管的 DeepSeek / Qwen、Ollama 等需要显式指定，
+   * 「关闭思考」才会真正发到服务端（#66）。
+   */
+  thinkingFormat?: ThinkingFormat;
+  /**
+   * 仅 `openai` 格式：关闭思考时发送的 `reasoning_effort` 值（如 `none`）。
+   * 缺省或空白 = 关闭时不发送该字段。
+   */
+  offReasoningEffort?: string;
+  /**
+   * 仅 `deepseek` / `qwen` 格式：开启思考时是否同时发送 `reasoning_effort`。
+   * 设置页选 deepseek / qwen 格式时即写入显式布尔值（pi-ai 对 NVIDIA、Together 等地址自动检测为
+   * 不发送，靠缺省表达「开」会显示与实际不符）；缺省只可能来自旧数据或手改，跟随 pi-ai 自动检测。
+   */
+  supportsReasoningEffort?: boolean;
   contextWindow?: number;
   maxTokens?: number;
 }
+
+/**
+ * 内置 API Key 厂商（DeepSeek、智谱等）里、目录（pi-ai 内置模型表）还没收录的额外模型（#68）。
+ * 协议配置（api / baseUrl / compat / headers / thinkingLevelMap 等）一律继承用户选定的
+ * 参照模型；参照模型从目录下架时该额外模型不可用，需在设置里重选，绝不静默换别的模板。
+ * 继承的 `thinkingFormat` 等 #66 字段不用于内置额外模型——思考参数格式由参照模型决定。
+ */
+interface BuiltinExtraModelDef extends CustomModelDef {
+  /** 参照模型：同厂商目录里某个模型的 id。 */
+  referenceModelId: string;
+}
+
+/** 各内置厂商的额外模型：provider key → 该厂商的额外模型列表。 */
+type BuiltinExtraModels = Record<string, BuiltinExtraModelDef[]>;
 
 export interface CustomProviderConfig {
   id: string;
@@ -122,6 +164,29 @@ export const mcpServers = storage.defineItem<MCPServerConfig[]>(
 // ─── Thinking level ───
 
 export type { ThinkingLevel };
+
+// Record<ThinkingLevel> 保证穷举：pi 新增档位时这里编译报错，守卫不会悄悄拒掉新值
+const THINKING_LEVEL_SET: Record<ThinkingLevel, true> = {
+  off: true,
+  minimal: true,
+  low: true,
+  medium: true,
+  high: true,
+  xhigh: true,
+  max: true,
+};
+
+/** 思考档位守卫：备份恢复 / 手改数据可能带进非法值，读配置时据此丢弃。 */
+export function isThinkingLevel(v: unknown): v is ThinkingLevel {
+  return typeof v === 'string' && Object.hasOwn(THINKING_LEVEL_SET, v);
+}
+
+/** 模型身份守卫：只认 provider / modelId 都是非空字符串的对象。 */
+export function isModelIdentity(v: unknown): v is ModelIdentity {
+  if (typeof v !== 'object' || v === null) return false;
+  const r = v as Record<string, unknown>;
+  return typeof r.provider === 'string' && r.provider !== '' && typeof r.modelId === 'string' && r.modelId !== '';
+}
 
 // ─── Storage items (WXT defineItem) ───
 
@@ -296,6 +361,11 @@ export const customProviders = storage.defineItem<CustomProviderConfig[]>(
   { fallback: [] },
 );
 
+const builtinExtraModels = storage.defineItem<BuiltinExtraModels>(
+  'local:builtinExtraModels',
+  { fallback: {} },
+);
+
 export const lastSelectedThinkingLevel = storage.defineItem<ThinkingLevel>(
   'local:thinkingLevel',
   { fallback: 'medium' },
@@ -312,6 +382,16 @@ export type FollowUpDelivery = 'queue' | 'steer';
 export const followUpDelivery = storage.defineItem<FollowUpDelivery>(
   'local:followUpDelivery',
   { fallback: 'queue' },
+);
+
+/**
+ * 总结 / 引用网页时是否让模型在观点后附上可定位原文的引用链接（#109）。只控制系统提示词里
+ * 带不带引用规则；聊天气泡里的 `#:~:text=` 链接不论开关都渲染成可点击定位的上标小圆标
+ *（关闭后已有回复里的引用照常可用）。默认开。
+ */
+export const pageCitations = storage.defineItem<boolean>(
+  'local:pageCitations',
+  { fallback: true },
 );
 
 /** 录制选项（录操作 / 网络请求），记住上次的选择。 */
@@ -475,6 +555,7 @@ export type ToolbarPlacement = 'above' | 'below';
  * 翻译）。两块 UI 各有显示开关；工具条的 AI 单独配置，缺省回退对话主模型。
  *
  * `toolbarModel` 缺省（undefined）= 跟随主模型，语义同压缩模型的「跟随对话模型」。
+ * `toolbarThinkingLevel` 缺省 = 不指定档位：请求不带思考参数，与引入该设置前逐字节一致（#111）。
  */
 export interface PageInteractionSettings {
   /** 悬浮球显示开关。默认 true */
@@ -485,10 +566,14 @@ export interface PageInteractionSettings {
   toolbarPlacement: ToolbarPlacement;
   /** 工具条专用模型；缺省回退主模型 */
   toolbarModel?: ModelIdentity;
+  /** 工具条思考档位；缺省 = 不指定（不发送思考参数）。动作可单独覆盖 */
+  toolbarThinkingLevel?: ThinkingLevel;
   /** 悬浮球的页面生效范围（include 空 = 所有页面，exclude 优先扣除） */
   ballPages: PageScope;
   /** 划词工具条的页面生效范围。与悬浮球各存一份——两块 UI 的干扰场景不同 */
   toolbarPages: PageScope;
+  /** 快捷键 / 右键菜单「总结当前页」的提示词（#95）；缺省 / 空白 = 当前界面语言的默认提示词 */
+  summaryPrompt?: string;
 }
 
 /** 页面交互设置默认值（新装机 fallback + 旧装机字段回填共用单一真理源）。 */
@@ -539,9 +624,19 @@ export function resolvePageInteractionSettings(
     showSelectionToolbar: merged.showSelectionToolbar,
     // 备份恢复原样写回存储值，可能带进非法值；不认识的一律回退默认。
     toolbarPlacement: merged.toolbarPlacement === 'below' ? 'below' : 'above',
-    ...(merged.toolbarModel ? { toolbarModel: merged.toolbarModel } : {}),
+    // 形状不对的模型身份（备份脏数据）丢弃 = 跟随主模型，免得设置页的模型选择器读到坏值
+    ...(isModelIdentity(merged.toolbarModel)
+      ? { toolbarModel: { provider: merged.toolbarModel.provider, modelId: merged.toolbarModel.modelId } }
+      : {}),
+    ...(isThinkingLevel(merged.toolbarThinkingLevel)
+      ? { toolbarThinkingLevel: merged.toolbarThinkingLevel }
+      : {}),
     ballPages: scopeOf('ballPages', legacy?.ballHiddenPages),
     toolbarPages: scopeOf('toolbarPages', legacy?.toolbarHiddenPages),
+    // 原样保留（含空白，设置页即改即存时不跟输入打架）；空白判定留给取用处。非字符串丢弃
+    ...(typeof merged.summaryPrompt === 'string' && merged.summaryPrompt
+      ? { summaryPrompt: merged.summaryPrompt }
+      : {}),
   };
 }
 
@@ -668,3 +763,6 @@ export const syncState = storage.defineItem<SyncState>(
   'local:syncState',
   { fallback: emptySyncState() },
 );
+
+export { builtinExtraModels };
+export type { ThinkingFormat, BuiltinExtraModelDef, BuiltinExtraModels };

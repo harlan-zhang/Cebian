@@ -15,8 +15,10 @@ import {
   compactionSettings,
   autoTitleSettings,
   followUpDelivery,
+  pageCitations,
   chatAppearance,
   customProviders,
+  builtinExtraModels,
   userInstructions,
   themePreference,
   languagePreference,
@@ -43,7 +45,10 @@ import {
   type ProviderCredentials,
   type WebDavConfig,
   type CustomProviderConfig,
+  type BuiltinExtraModels,
 } from '@/lib/persistence/storage';
+import { latestSessionRestore } from '@/lib/persistence/session-restore';
+import { normalizeExtraModels } from '@/lib/providers/extra-models';
 
 /**
  * 一个 storage item 在备份中的归属：
@@ -289,6 +294,7 @@ export const BACKUP_REGISTRY: BackupEntry<any>[] = [
   entry({ item: compactionSettings, storageClass: 'settings' }),
   entry({ item: autoTitleSettings, storageClass: 'settings' }),
   entry({ item: followUpDelivery, storageClass: 'settings' }),
+  entry({ item: pageCitations, storageClass: 'settings' }),
   // 对话区外观（字号 / 字体，无密钥）。无 fillMissing：merge 下本地没存过才从备份补入整个对象。
   entry({ item: chatAppearance, storageClass: 'settings' }),
   entry({
@@ -302,6 +308,23 @@ export const BACKUP_REGISTRY: BackupEntry<any>[] = [
     // 的 provider 补入（其 API key 由 providerCredentials 的补缺一并恢复）。
     fillMissing: (local: CustomProviderConfig[], backup: CustomProviderConfig[]) =>
       fillMissingById(local, backup, (p) => p.id),
+  }),
+  // 内置厂商的额外模型（#68；模型 id + 参照模型 + 能力开关，无密钥——鉴权用该厂商的 API Key）。
+  entry({
+    item: builtinExtraModels,
+    storageClass: 'settings',
+    // 合并：逐 provider 按 modelId 补缺——本地已有的模型保留本地配置，备份里本地没有的
+    // 模型补入；不能整组浅合并，否则本地有任一额外模型的厂商会丢掉备份里的其它模型。
+    // 两侧都先规整（异常备份 / 本地已损坏的值不能让恢复中断），合并后为空的厂商不写键。
+    // 规整结果是无原型字典，`constructor` / `__proto__` 这类键按普通厂商键处理。
+    fillMissing: (local: BuiltinExtraModels, backup: BuiltinExtraModels) => {
+      const merged = normalizeExtraModels(local);
+      for (const [provider, models] of Object.entries(normalizeExtraModels(backup))) {
+        const localList = Object.hasOwn(merged, provider) ? merged[provider] : [];
+        merged[provider] = fillMissingById(localList, models, (m) => m.modelId);
+      }
+      return merged;
+    },
   }),
   entry({ item: userInstructions, storageClass: 'settings' }),
   entry({ item: themePreference, storageClass: 'settings' }),
@@ -383,6 +406,8 @@ export const BACKUP_REGISTRY: BackupEntry<any>[] = [
   entry({ item: mobileEmulatedTabs, storageClass: 'exclude' }),
   // 「在侧边栏继续」的一次性交接标记（派生，备份无意义）。
   entry({ item: pendingSidePanelHandoff, storageClass: 'exclude' }),
+  // 最近一次会话恢复的通知（页面据此作废会话缓存的运行时信号）。
+  entry({ item: latestSessionRestore, storageClass: 'exclude' }),
   entry({ item: settingsFilePanelWidth, storageClass: 'exclude' }),
   entry({ item: lastSettingsSection, storageClass: 'exclude' }),
   entry({ item: updateNoticeState, storageClass: 'exclude' }),

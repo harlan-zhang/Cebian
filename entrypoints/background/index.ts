@@ -12,8 +12,10 @@ import { setupMcpOriginRules } from './mcp/origin-rules';
 import { seedDevStorage } from './providers/dev-seed';
 import { registerBackupHandler } from './chat/backup-handler';
 import { setupSync } from './sync/manager';
+import { setupSkillGrantRevocation } from './agent/skill-grant-revocation';
 import { setupPageActions } from '@/lib/page-actions/manager';
 import { runPageActionStream, materializeHandoff } from './page-actions/runner';
+import { setupPageSummary } from './page-summary';
 import { SUPPRESS_KIND } from '@/lib/page-actions/types';
 import { isRecorderRuntimeMessage, RECORDER_MSG_KIND, type RecorderControlMessage } from '@/lib/recorder/protocol';
 import { isInjectablePage } from '@/lib/browser/tab-actions';
@@ -46,12 +48,17 @@ export default defineBackground(() => {
   // 多设备同步：周期 alarm + 浏览器启动 + 扩展页手动 / 打开侧边栏触发。
   setupSync();
 
+  // 技能被删除 / 移走时撤销其「始终允许」授权，防止之后同名重装的技能继承旧授权。
+  setupSkillGrantRevocation();
+
   // 注册页面交互（悬浮球 / 划词工具条）的 runtime 消息处理器。
   setupPageActions({
     runStream: runPageActionStream,
     materializeHandoff,
     onContentPresent: handleContentPresent,
   });
+  // 快捷键 / 右键菜单「总结当前页」（#95）。
+  setupPageSummary();
 
   // 启动崩溃恢复：清理上次未收尾的整理。尽早触发；runOrganize 会 await 同一记忆化 promise，
   // 故整理流程不会与恢复重叠。其余记忆读取不强制等待它（崩溃恢复罕见、且 redoCommit 幂等）。

@@ -10,6 +10,7 @@
 
 import { listSessions } from '@/lib/persistence/db';
 import { readSessionRecordForBackup } from '@/lib/backup/sources/sessions';
+import { latestSessionRestore } from '@/lib/persistence/session-restore';
 import { syncConfig, syncState } from '@/lib/persistence/storage';
 import { errorDetail, runSyncCore, type SyncLocalAdapter } from '@/lib/sync/engine-core';
 import { createStorageAdapter } from '@/lib/sync/local-storage-adapter';
@@ -17,6 +18,7 @@ import { SyncRemote } from '@/lib/sync/remote';
 import type { SyncReason, SyncRunResult } from '@/lib/sync/types';
 import { sessionManager } from '../chat/session-manager';
 import { sessionStore } from '../chat/session-store';
+import { sessionWriteGate } from '../chat/session-write-gate';
 import { acquireKeepAlive, releaseKeepAlive } from '../lifecycle/keepalive';
 
 export type { SyncReason, SyncRunResult } from '@/lib/sync/types';
@@ -45,13 +47,36 @@ function createBackgroundAdapter(): SyncLocalAdapter {
     },
     readSessionRecord: readSessionRecordForBackup,
     async applySessionRecords(records) {
-      // merge 语义与备份恢复一致：只写比本地更新的
-      await sessionStore.applyAll(records, 'merge');
+      if (records.length === 0) return;
+      // 经 sessionManager.beginRestore 拿会话写入独占，停下受影响会话、提交后拆掉活 agent，
+      // 并写入 latestSessionRestore 通知打开中的侧边栏与历史面板刷新。
+      const scope = new Set(records.map((r) => r.id));
+      const lease = await sessionManager.beginRestore(scope);
+      try {
+        const applied = await lease.commit(records, 'merge');
+        if (applied.result.cleared || applied.result.written > 0) {
+          await latestSessionRestore
+            .setValue({
+              id: crypto.randomUUID(),
+              sessionIds: applied.result.cleared ? null : [...applied.rewritten],
+            })
+            .catch((err) => console.warn('[sync] failed to announce session restore:', err));
+        }
+      } finally {
+        lease.release();
+      }
     },
     async deleteSessions(ids) {
-      // 先摘掉活会话，否则它的下一次树写会把刚删的行重建出来
-      for (const id of ids) sessionManager.destroySession(id);
-      await sessionStore.deleteMany(ids);
+      if (ids.length === 0) return;
+      const deleted = await sessionWriteGate.withShared(async () => {
+        for (const id of ids) sessionManager.destroySession(id);
+        return sessionStore.deleteMany(ids);
+      });
+      if (deleted > 0) {
+        await latestSessionRestore
+          .setValue({ id: crypto.randomUUID(), sessionIds: [...ids] })
+          .catch((err) => console.warn('[sync] failed to announce session deletion:', err));
+      }
     },
     ...createStorageAdapter(),
   };

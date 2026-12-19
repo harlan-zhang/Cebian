@@ -14,6 +14,7 @@ import { listSessions } from '@/lib/persistence/db';
 import {
   deleteSessions,
   flushSessions,
+  prepareSessionsRestore,
   readSessionRecordForBackup,
   restoreSessions,
 } from '@/lib/backup/sources/sessions';
@@ -38,8 +39,14 @@ export function createPageAdapter(): SyncLocalAdapter {
     },
     readSessionRecord: readSessionRecordForBackup,
     async applySessionRecords(records) {
-      // merge 语义与备份恢复一致：只写比本地更新的
-      await restoreSessions(records, 'merge');
+      if (records.length === 0) return;
+      // 遵循 v1.9.0 恢复独占协议：先停下受影响会话并拿租约，再分块提交，最后释放独占。
+      const lease = await prepareSessionsRestore(records, 'merge');
+      try {
+        await restoreSessions(records, 'merge', lease.nonce);
+      } finally {
+        lease.finish();
+      }
     },
     async deleteSessions(ids) {
       await deleteSessions(ids);

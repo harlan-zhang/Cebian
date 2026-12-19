@@ -13,6 +13,7 @@ import { useChangelogOnUpdate } from '@/hooks/useChangelogOnUpdate';
 import { useChatAppearance } from '@/hooks/useChatAppearance';
 import { useFileDropGuard } from '@/hooks/useFileDropZone';
 import { useFolderPermissionPrompt } from '@/hooks/useFolderPermissionPrompt';
+import type { MessageFocus } from '@/hooks/useMessageFocus';
 import { themePreference } from '@/lib/persistence/storage';
 import { chatAppearanceStyle } from '@/lib/ui/chat-appearance';
 import { sessionListChannel } from '@/lib/agent/session-list-channel';
@@ -20,10 +21,11 @@ import { triggerSync } from '@/lib/sync/client';
 import { startSyncWatcher, stopSyncWatcher } from '@/lib/sync/watcher';
 import { OPEN_TRIGGER_MIN_INTERVAL_MS } from '@/lib/sync/types';
 import { t } from '@/lib/i18n';
-import { ChatPage } from './pages/chat';
+import { ChatPage, type ChatLocationState } from './pages/chat';
 import { useSidePanelToggle } from './useSidePanelToggle';
 import { useSidePanelHandoff } from './useSidePanelHandoff';
 import { useReturnToChatOnQuote } from './useSidePanelQuotes';
+import { useReturnToChatOnQuickPrompt } from './useSidePanelQuickPrompts';
 
 // Lazy-load Settings: pulls in CodeMirror, react-arborist, lightning-fs,
 // all provider/MCP forms, etc. — a large chunk that's only needed once
@@ -82,6 +84,12 @@ function App() {
     if (!pathnameRef.current.startsWith('/chat/')) navigateRef.current(lastChatPath, { replace: true });
   }, []);
   useReturnToChatOnQuote(returnToChat);
+  // 快捷键 / 右键菜单「总结当前页」（#95）送达时，停在非聊天页就直接去新对话（提问由聊天页发出，
+  // 已在聊天页时由它自己切到新对话）。
+  const goToNewChatForQuickPrompt = useCallback(() => {
+    if (!pathnameRef.current.startsWith('/chat/')) navigateRef.current('/chat/new', { replace: true });
+  }, []);
+  useReturnToChatOnQuickPrompt(goToNewChatForQuickPrompt);
 
   // 记住最近访问过的聊天路由（/chat/new 或 /chat/:sessionId），供退出设置时回到原处。
   useEffect(() => {
@@ -156,14 +164,21 @@ function App() {
     navigate('/chat/new');
   }, [location.pathname, navigate]);
 
-  const handleSelectSession = useCallback((sessionId: string) => {
+  const handleSelectSession = useCallback((sessionId: string, focus?: MessageFocus) => {
     setHistoryOpen(false);
+    // 从搜索结果打开（issue #101）：定位目标随导航 state 交给聊天页。
+    const state: ChatLocationState | undefined = focus ? { focus } : undefined;
     // If we're already viewing this session, do nothing — clearing chatTitle
     // and navigate-to-same-path would wipe the header without triggering a
     // resubscribe/IPC roundtrip to repopulate it.
-    if (location.pathname === `/chat/${sessionId}`) return;
+    // 例外：带定位目标时仍要导航（同一路径、新的 location.key），聊天页据此在当前会话里定位；
+    // 用 replace，免得同一会话在历史栈里叠出一串重复条目。标题不动——会话没换。
+    if (location.pathname === `/chat/${sessionId}`) {
+      if (state) navigate(`/chat/${sessionId}`, { state, replace: true });
+      return;
+    }
     setChatTitle('');
-    navigate(`/chat/${sessionId}`);
+    navigate(`/chat/${sessionId}`, { state });
   }, [location.pathname, navigate]);
 
   const handleDeleteSession = useCallback((deletedId: string) => {

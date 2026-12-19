@@ -5,6 +5,7 @@
 extName: "Cebian · 开源 AI 侧边栏智能体"
 extDescription: "浏览器侧边栏里的 AI 智能体，用你自己的 OpenAI / Anthropic / Google API Key，免订阅、无账号。读网页、拾取元素、装 MCP 工具、跑 Skill 工作流，数据全部本地存储。AGPL-3.0 开源。"
 actionTitle: "打开 Cebian 侧边栏"
+commandSummarizePage: "在新对话中总结当前页面"
 
 # ─── 通用（UI 中复用）───
 common:
@@ -21,6 +22,23 @@ common:
     older: "更早"
     pinned: "置顶"
     archived: "已归档"
+  # 历史面板的跨对话关键词搜索（issue #101）
+  historySearch:
+    placeholder: "搜索对话内容…"
+    clear: "清除搜索"
+    searching: "搜索中…"
+    failed: "搜索失败，请重试。"
+    results: "搜索结果"
+    # $1 = 搜索关键词
+    noResults: "没有找到包含「$1」的消息"
+    # $1 = 该对话里其余匹配的消息数
+    moreMatches:
+      1: "还有 1 处匹配"
+      n: "还有 $1 处匹配"
+    # $1 = 最多显示的对话数
+    limited: "仅显示最近 $1 个匹配的对话"
+    userMessage: "你的消息"
+    assistantMessage: "AI 回复"
   toggleTheme: "切换主题"
   settings: "设置"
   back: "返回"
@@ -135,9 +153,15 @@ pageActions:
     # $1 = 脚本抛出的错误
     transformFailed: "后处理脚本执行失败，显示原始输出——$1"
     empty: "没有输出。"
+  summarizePage:
+    menuTitle: "用 Cebian 总结此页面"
+    defaultPrompt: "读取当前页面内容，简明扼要地总结要点。"
 
 # ─── 设置 ───
 settings:
+  grantCleanup:
+    retry: "重试清理"
+    done: "旧授权已清理"
   nav:
     aria: "设置导航"
     providers: "AI 提供商"
@@ -231,6 +255,9 @@ settings:
       promptHint: "告诉模型如何处理选中文本。输入 $1 可插入变量。"
       # $1 / $2 = 模板变量名，渲染成字面量 {{name}}
       promptPlaceholder: "例如：提取 $1 中的要点，并用 $2 回答。"
+      modelAndThinking: "模型与思考"
+      modelHint: "默认跟随工具条设置。所选模型不可用时，依次改用工具条模型、对话模型。"
+      followToolbar: "跟随工具条设置"
       pages: "生效范围"
       transform: "输出后处理脚本（可选）"
       transformHint: "对生成完毕的输出做加工的 JavaScript。定义名为 transform(text, vars) 的函数，返回要显示的字符串。vars 与提示词模板同一套环境变量：selected_text、context、page_url、page_title、date、ui_language。脚本出错时原样显示原始输出。"
@@ -247,9 +274,18 @@ settings:
         below: "选区下方"
         hint: "这一侧放不下时，会自动出现在另一侧。"
     model:
-      label: "工具条模型"
-      hint: "划词工具条使用的模型。通常选择速度快、成本低的模型即可，默认与对话模型相同。"
+      label: "工具条模型与思考"
+      hint: "划词工具条使用的模型与思考深度。通常选择速度快、成本低的模型即可。模型默认与对话模型相同，思考深度默认不指定；每个操作可单独设置。"
       followMain: "与对话模型相同"
+      thinkingUnset: "不指定（默认）"
+    shortcut:
+      title: "总结页面快捷键"
+      hint: "按下快捷键，或在网页上右键选择「用 Cebian 总结此页面」，即可打开侧边栏并在新对话中总结该页面。"
+      binding: "快捷键"
+      unset: "未设置"
+      change: "修改快捷键"
+      prompt: "提示词"
+      promptHint: "作为新对话的第一条消息发送，所总结的页面会作为来源标签附在消息上。留空则使用默认提示词。"
   appearance:
     title: "外观"
     language:
@@ -315,6 +351,9 @@ settings:
       hint: "智能体工作时按 Enter 的效果。排队：等当前任务跑完再发出；插话：当前这一步结束后插入当前任务。Shift+Ctrl+Enter（Mac 上为 Shift+⌘+Enter）执行另一种。"
       queue: "排队"
       steer: "插话"
+    citations:
+      label: "引用网页原文"
+      hint: "总结或引用网页时，AI 会在观点后附上带编号的引用。点击即可跳到网页上的对应原文并高亮。"
     search:
       title: "联网搜索"
       hint: "设置搜索引擎的尝试顺序，第一个启用的引擎为首选。AI 可根据适用场景优先选择其他引擎；搜索被拦截、没有结果或执行失败时，Cebian 会按顺序尝试其余已启用的引擎。"
@@ -541,6 +580,8 @@ settings:
       mergeHint: "只新增与更新，不会删除本地数据"
       replace: "替换"
       replaceHint: "先清空所选分类，再按备份原样还原"
+      # 选中会话记录时显示（issue #101）
+      sessionsStopHint: "恢复会停止相关对话正在进行的回复，并暂停其排队消息。"
       catSessions: "会话记录"
       catSettings: "普通设置"
       catSkillsPrompts: "技能与提示词"
@@ -555,6 +596,10 @@ settings:
       invalidFile: "该文件不是有效的 Cebian 备份"
       incompatible: "该备份由更新版本的 Cebian 创建，无法恢复"
       corrupt: "该备份已损坏或不完整，无法恢复"
+      grantRevokeFailed: "无法撤销相关技能的授权，未做任何改动。请稍后重试，或重新打开设置页后再试"
+      grantCleanupFailed: "备份已恢复，但相关技能的旧授权清理失败。请点「重试清理」，无需重新恢复"
+      # $1 = skipped summary, e.g. "会话 3 · 文件 5"
+      grantCleanupFailedPartial: "备份已部分恢复（跳过 $1），但相关技能的旧授权清理失败。请点「重试清理」，无需重新恢复"
       passwordRequired: "该备份已加密，请输入口令"
       success: "恢复完成"
       failed: "恢复失败"
@@ -757,6 +802,15 @@ chat:
     recordingHarFailed: "HAR 保存失败"
     recordingHarDownload: "下载 HAR（完整网络记录）"
     recordingHarOpen: "打开 HAR（完整网络记录）"
+    # 「总结当前页」消息上的来源标签（#95）；$1 = 页面标题或域名
+    goToPage: "前往页面：$1"
+    # 对话内划词引用（#103）的来源说明行
+    fromConversation: "来自对话"
+  # 在对话消息里划词时浮出的工具条（#103）
+  selection:
+    toolbar: "选中文字操作"
+    quote: "引用"
+    quoteBusy: "输入框正忙，请稍后再引用"
   recorder:
     start: "开始录制"
     stop: "停止录制（会随下一条消息发送）"
@@ -792,6 +846,7 @@ chat:
       pageExecuteJs: "在你的网页中执行脚本 —— 读取和修改页面内容，并借助你的登录态进行操作"
       vfsRead: "读取该技能自己工作区文件夹中的文件"
       vfsWrite: "读写该技能自己工作区文件夹中的文件"
+      vfsData: "读写该技能自己的持久数据文件夹（跨对话共享）"
       bgFetchAny: "在后台向任意网站发起网络请求，绕过跨域限制"
       # $1 = 匹配模式（主机范围）
       bgFetchPattern: "在后台向 $1 发起网络请求，绕过跨域限制"
@@ -854,6 +909,8 @@ chat:
     nextBranch: "下一个版本"
     # 收尾 assistant 回复上分叉按钮的 tooltip / aria-label（issue #60）
     fork: "分叉"
+    # 助手回复里引用小圆标的 aria-label（issue #109）。$1 = 引用的网页原文，$2 = 网页的域名
+    citation: "跳转到 $2 上的引用原文：$1"
   contextUsage:
     # 输入框旁进度环的无障碍名称 / 悬停提示。$1 = 已用百分比
     label: "上下文已用 $1%"
@@ -873,6 +930,9 @@ chat:
     droppedDivider: "此前上下文摘要失败，已丢弃"
     # 压缩 LLM 调用进行中的底部状态条
     status: "正在压缩上下文…"
+  restoreWait:
+    # 发送 / 重试 / 编辑在等备份恢复完成时，代替思考占位显示（issue #101）
+    status: "正在等待备份恢复完成…"
   session:
     loading: "加载会话中…"
     modelError: "模型返回错误"
@@ -900,6 +960,8 @@ chat:
     exampleTabsTitle: "整理我的标签页"
     exampleTabsPrompt: "请看看我当前打开了哪些标签页，按主题帮我归类，并指出可以关掉的重复页面。"
     scrollToBottom: "跳至最新消息"
+    prevTurn: "上一条提问"
+    nextTurn: "下一条提问"
 
 # ─── 提供商子组件（OAuth / API Key / 自定义）───
 provider:
@@ -954,10 +1016,23 @@ provider:
     contextWindowPlaceholder: "128000（默认）"
     maxTokens: "最大输出"
     maxTokensPlaceholder: "0（不限）"
+    # $1 = 留空时采用的 token 数
+    tokenDefaultPlaceholder: "$1（默认）"
     tokensHint: "留空即用默认 · 上下文窗口决定何时压缩历史，并非硬上限"
     toolCalling: "工具调用"
     toolCallingHint: "模型不支持 function calling 时关闭：请求不再携带工具，模型只能对话"
     noTools: "无工具"
+    thinkingFormat: "思考参数格式"
+    thinkingFormatAuto: "自动（按地址识别）"
+    thinkingFormatOpenai: "OpenAI reasoning_effort（Ollama、vLLM 等）"
+    thinkingFormatDeepseek: "DeepSeek"
+    thinkingFormatQwen: "Qwen · DashScope"
+    thinkingFormatQwenChatTemplate: "Qwen chat template（vLLM / SGLang 部署的 Qwen）"
+    thinkingFormatOpenrouter: "OpenRouter"
+    thinkingFormatHint: "决定开启和关闭思考时的请求格式。「自动」按服务地址识别；关闭思考不生效时请手动指定。"
+    offReasoningEffort: "关闭思考时发送的值"
+    offReasoningEffortPlaceholder: "留空则不发送"
+    sendReasoningEffort: "同时发送思考深度（reasoning_effort）"
     manualModelPlaceholder: "手动输入 Model ID"
     addManual: "手动添加模型"
     advanced: "高级设置"
@@ -974,6 +1049,24 @@ provider:
       count: "已选 $1 / $2"
       empty: "提供商没有返回任何模型，可以手动添加。"
       noMatch: "没有匹配的模型"
+  # 内置 API Key 提供商的额外模型：内置列表里还没有的模型（issue #68）
+  extraModels:
+    # $1 = 额外模型数量
+    title: "额外模型（$1）"
+    hint: "添加该提供商已上线、但内置列表里还没有的模型。请求格式沿用所选的参照模型。"
+    reference: "新模型的参照模型"
+    referenceShort: "参照"
+    # $1 = 模型 ID
+    referenceFor: "$1 的参照模型"
+    referenceHint: "手动添加或从远端获取的模型都按这个模型的格式发请求，之后也可以逐个修改。"
+    chooseReference: "选择参照模型"
+    # $1 = 已从内置列表下架的参照模型 ID
+    referenceMissing: "参照模型 $1 已不可用，请重新选择后才能继续使用这个模型。"
+    included: "已收录"
+    shadowed: "内置列表已收录这个模型，这一条不再生效。"
+    # $1 = 模型 ID
+    alreadyIncluded: "$1 已在内置模型列表中"
+    fetchNeedsKey: "先在上方保存 API Key，才能获取该提供商的模型列表。"
 
 # ─── 工具运行时标签（在 ToolCard 中显示）───
 tools:
@@ -1163,13 +1256,21 @@ errors:
     invalid: "页面匹配规则格式错误。"
     duplicate: "该规则已存在。"
   modelUnavailable: "所选模型已不可用，请重新选择。"
+  # 恢复前有对话或在途的对话写入没能及时结束，恢复在写入任何数据之前取消（issue #101）
+  restoreStopTimeout: "有对话没能及时停下，恢复已取消，未做任何更改，请稍后再试。"
+  # 恢复长时间没有动静（页面关闭或卡住），已放开对话写入，之后的步骤一律拒绝（issue #101）
+  restoreExpired: "恢复已超时，请重新发起。"
   # 手动压缩上下文失败（issue #85）
   compactionUnavailable: "无法压缩上下文：所用模型没有可用的凭证，请检查提供商设置。"
   compactionFailed: "上下文压缩失败，对话保持不变，请稍后重试。"
   pageActionGone: "找不到该操作。"
   pageActionSaveFailed: "保存失败，请重试。"
+  summaryPromptSaveFailed: "总结提示词保存失败，请重试。"
+  extraModelsSaveFailed: "额外模型保存失败，请重试。"
   compactionSettingsSaveFailed: "保存上下文压缩设置失败，请重试。"
   followUpSettingSaveFailed: "保存任务运行中发送消息的设置失败，请重试。"
+  citationNotFound: "在该网页上找不到引用的原文，网页内容可能已变化。"
+  citationSettingSaveFailed: "保存「引用网页原文」设置失败，请重试。"
   queuedMessageGone: "这条消息已不在队列中，可能已发出或在其他窗口被删除。"
   appearanceSaveFailed: "保存外观设置失败，请重试。"
   languageSwitchFailed: "切换语言失败，请重试。"
@@ -1223,3 +1324,5 @@ errors:
     # $1 = 技能名称
     reservedName: "该技能名称为系统保留：$1"
     parseFrontmatter: "无法解析 SKILL.md 的 frontmatter。"
+    grantRevokeFailed: "无法撤销同名技能原有的授权，未导入任何技能。请稍后重试。"
+    grantCleanupFailed: "技能已导入，但旧授权清理失败。请点「重试清理」，无需重新导入。"

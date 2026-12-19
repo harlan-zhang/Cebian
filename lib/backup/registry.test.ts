@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import * as storageModule from '@/lib/persistence/storage';
-import type { MCPServerConfig, CustomProviderConfig } from '@/lib/persistence/storage';
+import * as sessionRestoreModule from '@/lib/persistence/session-restore';
+import type { MCPServerConfig, CustomProviderConfig, BuiltinExtraModels, BuiltinExtraModelDef } from '@/lib/persistence/storage';
 import type { CustomPageAction, PageActionsConfig } from '@/lib/page-actions/types';
 import type { CustomSearchEngine, SearchEnginesConfig } from '@/lib/search/types';
 import {
@@ -23,10 +24,10 @@ function isStorageItem(v: unknown): v is { key: string } {
 }
 
 describe('BACKUP_REGISTRY 覆盖性', () => {
-  it('lib/storage.ts 导出的每个 storage item 都已在注册表登记', () => {
+  it('lib/persistence/storage.ts 与 session-restore.ts 导出的每个 storage item 都已在注册表登记', () => {
     const registered = registeredStorageKeys();
     const missing: string[] = [];
-    for (const value of Object.values(storageModule)) {
+    for (const value of [...Object.values(storageModule), ...Object.values(sessionRestoreModule)]) {
       if (isStorageItem(value) && !registered.has(value.key)) {
         missing.push(value.key);
       }
@@ -254,6 +255,87 @@ describe('customProviders 密钥拆分 / 恢复', () => {
     const restored = restoreCustomProviderHeaders(local, secret, 'replace');
     expect(restored).toHaveLength(1);
     expect(restored[0].id).toBe('p-plain');
+  });
+});
+
+describe('builtinExtraModels 合并补缺', () => {
+  const fillMissing = BACKUP_REGISTRY.find(
+    (e) => e.item.key === 'local:builtinExtraModels',
+  )!.fillMissing! as (local: BuiltinExtraModels, backup: BuiltinExtraModels) => BuiltinExtraModels;
+
+  const model = (modelId: string, referenceModelId = 'ref'): BuiltinExtraModelDef => ({
+    modelId,
+    name: modelId,
+    reasoning: false,
+    referenceModelId,
+  });
+
+  it('登记为 settings 类', () => {
+    const entry = BACKUP_REGISTRY.find((e) => e.item.key === 'local:builtinExtraModels')!;
+    expect(entry.storageClass).toBe('settings');
+  });
+
+  it('同一厂商逐 modelId 补缺：本地保留本地配置，备份里本地没有的模型补入', () => {
+    const merged = fillMissing(
+      { deepseek: [model('deepseek-v9', 'local-ref')] },
+      { deepseek: [model('deepseek-v9', 'backup-ref'), model('deepseek-v10')] },
+    );
+    expect(merged.deepseek.map((m) => m.modelId)).toEqual(['deepseek-v9', 'deepseek-v10']);
+    expect(merged.deepseek[0].referenceModelId).toBe('local-ref');
+  });
+
+  it('不同厂商互不影响：本地没有的厂商整组补入，本地独有的厂商保留', () => {
+    const merged = fillMissing(
+      { zai: [model('glm-9')] },
+      { deepseek: [model('deepseek-v9')] },
+    );
+    expect(Object.keys(merged).sort()).toEqual(['deepseek', 'zai']);
+    expect(merged.zai.map((m) => m.modelId)).toEqual(['glm-9']);
+    expect(merged.deepseek.map((m) => m.modelId)).toEqual(['deepseek-v9']);
+  });
+
+  it('备份内重复 id 只取首个；备份里的非数组值忽略；不改入参', () => {
+    const local: BuiltinExtraModels = { deepseek: [model('a')] };
+    const merged = fillMissing(local, {
+      deepseek: [model('b'), model('b', 'dup')],
+      zai: 'broken' as unknown as BuiltinExtraModelDef[],
+    });
+    expect(merged.deepseek.map((m) => m.referenceModelId)).toEqual(['ref', 'ref']);
+    // 规整后为空的厂商不写键
+    expect('zai' in merged).toBe(false);
+    expect(local.deepseek).toHaveLength(1);
+  });
+
+  it('异常数据不让合并中断：备份为 null / 非对象、元素为 null、本地已是非数组', () => {
+    const local: BuiltinExtraModels = { deepseek: [model('a')] };
+    expect(fillMissing(local, null as unknown as BuiltinExtraModels)).toEqual(local);
+    expect(fillMissing(local, 'broken' as unknown as BuiltinExtraModels)).toEqual(local);
+    expect(fillMissing(local, { deepseek: [null, model('b')] } as unknown as BuiltinExtraModels).deepseek.map((m) => m.modelId))
+      .toEqual(['a', 'b']);
+    const brokenLocal = { deepseek: 'oops', zai: [null] } as unknown as BuiltinExtraModels;
+    const merged = fillMissing(brokenLocal, { deepseek: [model('b')] });
+    expect(merged).toEqual({ deepseek: [model('b')] });
+    expect(fillMissing(null as unknown as BuiltinExtraModels, { deepseek: [model('b')] })).toEqual({ deepseek: [model('b')] });
+  });
+
+  it('原型同名键（constructor / __proto__ / toString）按普通键合并，不取继承属性、不改原型', () => {
+    const backup = JSON.parse(
+      '{"constructor":[{"modelId":"x","referenceModelId":"r"}],"__proto__":[{"modelId":"y","referenceModelId":"r"}],"toString":[{"modelId":"z","referenceModelId":"r"}]}',
+    ) as BuiltinExtraModels;
+    const ids = (value: BuiltinExtraModels, key: string) => value[key].map((m) => m.modelId);
+    const merged = fillMissing({}, backup);
+    expect(Object.keys(merged).sort()).toEqual(['__proto__', 'constructor', 'toString']);
+    expect(ids(merged, 'constructor')).toEqual(['x']);
+    expect(ids(merged, '__proto__')).toEqual(['y']);
+    expect(ids(merged, 'toString')).toEqual(['z']);
+    expect(({} as Record<string, unknown>).y).toBeUndefined();
+    // 本地也带同名键：按 modelId 补缺
+    const again = fillMissing(merged, JSON.parse('{"constructor":[{"modelId":"x2","referenceModelId":"r"}]}'));
+    expect(ids(again, 'constructor')).toEqual(['x', 'x2']);
+  });
+
+  it('两侧都为空 → 空对象，不写任何厂商键', () => {
+    expect(fillMissing({}, { deepseek: [] })).toEqual({});
   });
 });
 

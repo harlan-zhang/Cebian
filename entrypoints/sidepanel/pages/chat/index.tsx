@@ -1,16 +1,12 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { toast } from 'sonner';
-import { ArrowDown, Paperclip } from 'lucide-react';
+import { Paperclip } from 'lucide-react';
 import { ScrollArea } from '@/components/ui/scroll-area';
-import { Button } from '@/components/ui/button';
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip';
 import { ChatInput, type ChatInputHandle } from '@/components/chat/ChatInput';
 import { WelcomeScreen } from '@/components/chat/WelcomeScreen';
+import { ChatScrollControls } from '@/components/chat/ChatScrollControls';
+import { ChatSelectionToolbar } from '@/components/chat/ChatSelectionToolbar';
 import {
   UserMessageBubble,
   AgentMessage,
@@ -18,6 +14,7 @@ import {
   ThinkingBlock,
   CompactionDivider,
   CompactionPlaceholder,
+  RestoreWaitPlaceholder,
   PermissionRequestBlock,
 } from '@/components/chat/Message';
 import { ToolCard } from '@/components/chat/ToolCard';
@@ -38,15 +35,20 @@ import { isCompactionSummary } from '@/lib/agent/compaction-summary';
 import { isPermissionRequest } from '@/lib/agent/tool-permissions';
 import { useBackgroundAgent } from '@/hooks/useBackgroundAgent';
 import { useStickToBottom } from '@/hooks/useStickToBottom';
+import { useMessageFocus, type MessageFocus } from '@/hooks/useMessageFocus';
 import { useFileDropZone, type FileDrop } from '@/hooks/useFileDropZone';
 import { useStorageItem } from '@/hooks/useStorageItem';
-import { lastSelectedModel, lastSelectedThinkingLevel as thinkingLevelStorage, providerCredentials, customProviders, type FollowUpDelivery, type ModelIdentity, type ThinkingLevel } from '@/lib/persistence/storage';
-import { hasUsableModel } from '@/lib/providers/usable-models';
+import { lastSelectedModel, lastSelectedThinkingLevel as thinkingLevelStorage, providerCredentials, customProviders, builtinExtraModels, type FollowUpDelivery, type ModelIdentity, type ThinkingLevel } from '@/lib/persistence/storage';
+import { hasUsableModel, isUsableModel } from '@/lib/providers/usable-models';
 import type { Attachment, QuoteAttachment } from '@/lib/agent/attachments';
 import type { SlashPrompt } from '@/lib/ai-config/slash-prompt';
 import type { SessionSnapshot } from '@/lib/ipc/protocol';
 import { t } from '@/lib/i18n';
 import { useIncomingQuotes } from '../../useSidePanelQuotes';
+import { useIncomingQuickPrompts, type QuickPromptDelivery } from '../../useSidePanelQuickPrompts';
+import { planQuickPromptDelivery } from '../../quickPromptDecision';
+import { pauseQuickPrompt } from '@/lib/page-actions/channel';
+import type { PendingQuickPrompt } from '@/lib/page-actions/types';
 
 /**
  * 交互式工具（如 ask_user）被用户取消时，结果的 `details` 带 `cancelled: true`。
@@ -57,12 +59,21 @@ function isCancelledToolResult(tr: ToolResultMessage): boolean {
   return typeof details === 'object' && details !== null && Boolean(details.cancelled);
 }
 
+/** 聊天路由的导航 state。`focus`：从历史搜索结果打开时要定位的消息（issue #101）。 */
+export interface ChatLocationState {
+  focus?: MessageFocus;
+}
+
+/** 「总结当前页」（#95）在没有可用模型时弹的提示：固定 id，发出去后据此收起。 */
+const QUICK_PROMPT_MODEL_TOAST = 'quick-prompt-need-model';
+
 // ─── ChatPage ───
 
 export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: () => void; onTitleChange?: (title: string) => void }) {
   const { sessionId: routeSessionId } = useParams<{ sessionId?: string }>();
   const isNewChat = !routeSessionId || routeSessionId === 'new';
   const navigate = useNavigate();
+  const location = useLocation();
 
   // 本窗口 / 本对话「当前选中的模型 / 思考档」本地草稿。发送 / 重试时随消息带出作
   // turn；新对话从全局种子 seed、已有会话从会话行（onSessionLoaded）seed。不直连全局
@@ -75,20 +86,31 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
   // 自定义 provider——用户刚在设置里配好就实时反映，这正是 watch 的正当用途。
   const [creds] = useStorageItem(providerCredentials, {});
   const [customs] = useStorageItem(customProviders, []);
-  const canStartChat = useMemo(() => hasUsableModel(creds, customs), [creds, customs]);
+  const [extraModels] = useStorageItem(builtinExtraModels, {});
+  const canStartChat = useMemo(
+    () => hasUsableModel(creds, customs, extraModels),
+    [creds, customs, extraModels],
+  );
 
   // 新对话：seed 自全局「新对话默认种子」（= 用户上次切到的）。全局种子只是持久化
   // 偏好、不驱动任何实时 UI（真正响应式的是上面的 turn 草稿），故这里直接异步读一次
   // 即可，不用 useStorageItem 订阅——避免 watch 回调的多余重渲染 + 自写触发的 seed
   // 空跑 + 双切闪烁竞态。代价：另一个窗口在新对话里切模型不会实时同步到本窗口的未
   // 动过新对话（WYSIWYG，反而更可预期），种子仍正确写入不丢。
+  // `newChatSeeded`：本次进入新对话后种子已读完。「总结当前页」（#95）要等它，免得带着上一个
+  // 会话的模型草稿去建新会话。
+  const [newChatSeeded, setNewChatSeeded] = useState(false);
   useEffect(() => {
-    if (!isNewChat) return;
+    if (!isNewChat) {
+      setNewChatSeeded(false);
+      return;
+    }
     let mounted = true;
     Promise.all([lastSelectedModel.getValue(), thinkingLevelStorage.getValue()]).then(([m, l]) => {
       if (!mounted) return;
       setTurnModel(m);
       setTurnThinking(l ?? 'medium');
+      setNewChatSeeded(true);
     });
     return () => { mounted = false; };
   }, [isNewChat]);
@@ -122,11 +144,23 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
   }, []);
   const fileDrop = useFileDropZone({ enabled: !composerDispatching, onDrop: handleFileDrop });
 
-  // 划词「引用提问」（#70）送来的网页引用：交给输入框，用户在下面写问题
+  // 划词「引用提问」（#70）送来的网页引用：交给输入框，用户在下面写问题。输入框处理过（哪怕
+  // 全是重复）就算收下，让 background 删掉；正忙时不算，稍后再送
   const handleIncomingQuotes = useCallback((quotes: QuoteAttachment[]) => {
-    return inputRef.current?.addQuotes(quotes) ?? false;
+    return inputRef.current?.addQuotes(quotes).status === 'handled';
   }, []);
   useIncomingQuotes(handleIncomingQuotes);
+
+  // 对话内划词「引用」（#103）：确实加进输入框才返回 true（工具条随后清掉选区）；正忙、重复、
+  // 名额已满时保留选区，让用户稍后再点（重复 / 满额的提示由输入框给）
+  const handleConversationQuote = useCallback((text: string) => {
+    const result = inputRef.current?.addQuotes([{ type: 'quote', text, origin: 'conversation' }]);
+    if (result?.status !== 'handled') {
+      toast.info(t('chat.selection.quoteBusy'));
+      return false;
+    }
+    return result.added > 0;
+  }, []);
 
   // ─── Agent port (all agent/session logic via background) ───
   const {
@@ -174,7 +208,7 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
     }, [navigate]),
   });
 
-  const { messages, branchInfo, isAgentRunning, isCompacting, sessionId: activeSessionId, sessionTitle, lastError, contextUsage, queue, queuePaused } = state;
+  const { messages, branchInfo, isAgentRunning, isCompacting, waitingForRestore, sessionId: activeSessionId, sessionTitle, lastError, contextUsage, queue, queuePaused } = state;
 
   // Mirror activeSessionId into a ref so the subscribe-effect can read the
   // latest value WITHOUT re-running when activeSessionId changes. Putting
@@ -222,12 +256,23 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
   // as soon as the user scrolls up. Resumes when the user scrolls back near
   // the bottom. Driven internally by ResizeObserver, so no `messages`-dep
   // effect needed here.
-  const { scrollRef, isAtBottom, scrollToBottom } = useStickToBottom();
+  const { scrollRef, isAtBottom, scrollToBottom, scrollToElement, getViewport } = useStickToBottom();
 
   // Force-pin to bottom when switching sessions or opening a fresh chat.
   useEffect(() => {
     scrollToBottom({ force: true });
   }, [activeSessionId, isNewChat, scrollToBottom]);
+
+  // 从历史搜索结果打开（issue #101）：消息到齐后把命中的那条滚出来并高亮。必须声明在上面
+  // 「强制回底部」之后——同一次提交里 effect 按声明顺序执行，定位要在回底之后。
+  useMessageFocus({
+    focus: (location.state as ChatLocationState | null)?.focus,
+    focusKey: location.key,
+    ready: !isNewChat && routeSessionId === activeSessionId && messages.length > 0,
+    sessionId: activeSessionId,
+    scrollToElement,
+    getViewport,
+  });
 
   // Force-pin when the user sends a new message — sending is an explicit
   // intent to see the latest output.
@@ -258,6 +303,64 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
     [scrollToBottom, send, turnModel, turnThinking, isNewChat, routeSessionId, activeSessionId],
   );
 
+  // 快捷键 / 右键菜单「总结当前页」（#95）：每条提问都在一个全新的对话里发出，正文只有提示词，
+  // 目标页作为 `page` 附件随消息走。不在新对话就先切过去；要等旧会话退订完（activeSessionId
+  // 归空）、模型种子读完、输入框没在发送，才走与手动发送相同的 handleSend。显式传
+  // expectedSessionId=null：上一条刚发出、会话还没建好时这一条会被挡下（稍后重试），不会被追加
+  // 进上一条的会话。
+  // 没有可用模型时不发、不确认、也不动输入框里的草稿：提示一次去选模型，并让 background 把这条
+  // 标记为已暂停。已暂停的提问（含其他挂载 / 其他实例暂停的）不再触发跳转、不再提示，只在停在
+  // 新对话且模型可用时发出（下面的 quickPromptWake 唤醒）。决策规则见 planQuickPromptDelivery。
+  // `quickPromptNotified` 只是本次挂载内的兜底：暂停消息没送到 background 时也不重复提示。
+  const quickPromptNotified = useRef(new Set<string>());
+  const deliverQuickPrompt = useCallback(async (prompt: PendingQuickPrompt, windowId: number, resuming: boolean): Promise<QuickPromptDelivery> => {
+    const paused = prompt.paused === true || quickPromptNotified.current.has(prompt.id);
+    const ready = isNewChat && activeSessionId === null && newChatSeeded && !composerDispatching;
+    // 与手动发送同一道门禁（ChatInput 的 isUsableModel）：没选模型、或选的已失效（下架 / 凭据被删）
+    // 时发出去只会留下一条报错的会话。直接读存储而不用上面的订阅值——侧边栏刚被快捷键打开时
+    // 订阅还停在空的缺省值上，会把可用的模型误判成不可用。
+    let modelUsable = false;
+    if (ready && turnModel) {
+      const [credsNow, customsNow, extraNow] = await Promise.all([
+        providerCredentials.getValue(),
+        customProviders.getValue(),
+        builtinExtraModels.getValue(),
+      ]);
+      modelUsable = isUsableModel(turnModel, credsNow, customsNow, extraNow);
+    }
+    switch (planQuickPromptDelivery({ paused, resuming, isNewChat, ready, modelUsable })) {
+      case 'go-to-new-chat':
+        navigate('/chat/new');
+        return 'retry';
+      case 'wait':
+        return 'retry';
+      case 'hold':
+        return 'blocked';
+      case 'pause': {
+        quickPromptNotified.current.add(prompt.id);
+        toast.error(turnModel ? t('errors.modelUnavailable') : t('chat.composer.needModel'), {
+          id: QUICK_PROMPT_MODEL_TOAST,
+          action: onOpenSettings ? { label: t('chat.composer.goToSettings'), onClick: onOpenSettings } : undefined,
+        });
+        await pauseQuickPrompt(windowId, prompt.id);
+        return 'blocked';
+      }
+      case 'send': {
+        const page: Attachment = { type: 'page', tabId: prompt.tabId, url: prompt.url, title: prompt.title };
+        const result = await handleSend(prompt.text, [page], null, undefined, undefined);
+        if (result.status !== 'dispatched') return 'retry';
+        // 选好模型、暂停的提问发出去了，「请先选模型」的提示就过时了
+        toast.dismiss(QUICK_PROMPT_MODEL_TOAST);
+        return 'sent';
+      }
+    }
+  }, [isNewChat, navigate, activeSessionId, newChatSeeded, composerDispatching, turnModel, handleSend, onOpenSettings]);
+  // 暂停中的提问只在「停在新对话、且它的模型变得可用」时再试：选了模型、或在设置里补好了凭据。
+  // 用户此时若点进了一个模型可用的旧会话，不能因此被拽回新对话去发早先的总结——等他回到新对话
+  // （或下一次触发）再投递。
+  const quickPromptWake = isNewChat && !!turnModel && isUsableModel(turnModel, creds, customs, extraModels);
+  useIncomingQuickPrompts(deliverQuickPrompt, quickPromptWake);
+
   // 重试同样携带本轮选中的模型 / 思考档，支持「换个模型再重试」。`entryId` 指定
   // 要重试的那一轮的 user 消息（历史任意轮）；缺省 = 最后一轮。
   const handleRetry = useCallback((entryId?: string) => {
@@ -283,7 +386,8 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
 
   const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
   // 压缩期间隐藏思考占位符，改由专门的压缩状态条提示，避免两个动效重叠。
-  const showWaitingPlaceholder = effectiveRunning && !isCompacting && lastMsg && lastMsg.role === 'user';
+  // 等备份恢复时同理，改由等待提示占位（issue #101）。
+  const showWaitingPlaceholder = effectiveRunning && !isCompacting && !waitingForRestore && lastMsg && lastMsg.role === 'user';
 
   // History of user-typed prompts in this session, oldest first; consumed by
   // ChatInput's ↑/↓ navigation. Strips the <user-request> wrapper added by
@@ -344,6 +448,8 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
                 <UserMessageBubble
                   key={`user-${entryId ?? idx}`}
                   msg={msg}
+                  entryId={entryId}
+                  turnAnchor
                   sessionId={activeSessionId}
                   onEdit={canEdit && entryId ? (text) => handleEdit(entryId, text) : undefined}
                   branch={branch
@@ -477,6 +583,7 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
               return (
                 <AgentMessage
                   key={`asst-${msg.entryId ?? idx}`}
+                  entryId={msg.entryId}
                   isStreaming={isStreaming}
                   showHeader={showHeader}
                   meta={meta}
@@ -621,7 +728,7 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
                   .join('');
                 if (text) {
                   return (
-                    <UserMessageBubble key={`tr-${idx}`}>
+                    <UserMessageBubble key={`tr-${idx}`} entryId={msg.entryId}>
                       {text}
                     </UserMessageBubble>
                   );
@@ -641,6 +748,9 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
           {/* Compaction in-progress placeholder: normal Cebian Agent shell + grey italic status */}
           {isCompacting && <CompactionPlaceholder />}
 
+          {/* Waiting for a backup restore: the turn has not started yet, Stop cancels it */}
+          {waitingForRestore && <RestoreWaitPlaceholder />}
+
           {/* Error display */}
           {lastError && !isAgentRunning && (
             <div className="text-sm text-destructive bg-destructive/10 border border-destructive/20 rounded-lg px-3 py-2">
@@ -658,22 +768,14 @@ export function ChatPage({ onOpenSettings, onTitleChange }: { onOpenSettings?: (
         </div>
       </ScrollArea>
 
-        {!isAtBottom && (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <Button
-                variant="secondary"
-                size="icon"
-                aria-label={t('chat.session.scrollToBottom')}
-                onClick={() => scrollToBottom({ force: true })}
-                className="absolute bottom-3 right-3 size-8 rounded-full shadow-md border border-border/60 bg-background/90 backdrop-blur hover:bg-background"
-              >
-                <ArrowDown className="size-4" />
-              </Button>
-            </TooltipTrigger>
-            <TooltipContent>{t('chat.session.scrollToBottom')}</TooltipContent>
-          </Tooltip>
-        )}
+        <ChatScrollControls
+          isAtBottom={isAtBottom}
+          onScrollToBottom={() => scrollToBottom({ force: true })}
+          getViewport={getViewport}
+          scrollToElement={scrollToElement}
+        />
+
+        <ChatSelectionToolbar getContainer={getViewport} onQuote={handleConversationQuote} />
       </div>
 
       <ChatInput

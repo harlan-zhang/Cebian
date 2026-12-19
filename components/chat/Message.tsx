@@ -7,6 +7,7 @@ import { CopyButton } from '@/components/common/CopyButton';
 import { MarkdownRenderer } from '@/components/common/MarkdownRenderer';
 import { MessageMetaRow, type MessageMetaProps } from '@/components/chat/MessageMetaRow';
 import { QuoteBlock } from '@/components/chat/QuoteBlock';
+import { PageSourceChip } from '@/components/chat/PageSourceChip';
 import { extractUserText, extractUserAttachments, extractSlashPrompt } from '@/lib/agent/message-helpers';
 import { showDialog } from '@/lib/ui/dialog';
 import { RECORDING_MIME } from '@/lib/agent/attachments';
@@ -16,6 +17,8 @@ import { downloadFile } from '@/lib/utils';
 import { recordingMetaText, recordingTitle } from '@/components/chat/recording-meta';
 import { RECORDING_HAR_DIR } from '@/lib/recorder/constants';
 import { browser } from 'wxt/browser';
+import { toast } from 'sonner';
+import { openCitation } from '@/lib/browser/text-fragment';
 import type { Message } from '@earendil-works/pi-ai';
 
 /* ─── Branch switcher ─── */
@@ -88,9 +91,16 @@ export function UserMessageBubble({
   onEdit,
   branch,
   sessionId,
+  entryId,
+  turnAnchor,
 }: {
   msg?: Message;
   children?: ReactNode;
+  /** 该消息在会话树里的 entry id，渲染为 `data-entry-id`，供按 entry 找到消息节点（如跨会话搜索后的跳转定位、测试）；未落树的消息没有。 */
+  entryId?: string;
+  /** 是否作为「上一条 / 下一条提问」导航的锚点（#89）：只有真实的用户提问才是，
+   *  交互式工具结果复用这个气泡时不传。 */
+  turnAnchor?: boolean;
   /** 当前会话 id，用来拼录制 HAR 的打开地址；缺省时不显示 HAR 入口。 */
   sessionId?: string | null;
   /** 编辑已发送消息（issue #44）：以新文案从此消息重新生成。仅当消息已落树
@@ -102,7 +112,7 @@ export function UserMessageBubble({
   const text = msg ? extractUserText(msg) : null;
   const slashPrompt = useMemo(() => msg ? extractSlashPrompt(msg) : null, [msg]);
   const attachments = useMemo(() => msg ? extractUserAttachments(msg) : null, [msg]);
-  const hasAttachments = attachments && (attachments.images.length > 0 || attachments.elements.length > 0 || attachments.files.length > 0 || attachments.recordings.length > 0);
+  const hasAttachments = attachments && (attachments.images.length > 0 || attachments.elements.length > 0 || attachments.files.length > 0 || attachments.recordings.length > 0 || attachments.pages.length > 0);
 
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
@@ -124,9 +134,15 @@ export function UserMessageBubble({
     if (next && next !== text) onEdit?.(next);
   };
 
+  // 锚点属性在编辑态 / 展示态两种根节点上都要有，编辑时导航仍能定位到这一轮
+  const anchorProps = {
+    'data-entry-id': entryId,
+    'data-chat-turn': turnAnchor ? '' : undefined,
+  };
+
   if (editing) {
     return (
-      <div className="self-end w-[95%]">
+      <div className="self-end w-[95%]" {...anchorProps}>
         <div className="bg-card border border-border rounded-2xl p-2 flex flex-col gap-2">
           <textarea
             ref={textareaRef}
@@ -177,18 +193,19 @@ export function UserMessageBubble({
   const hasBubble = hasText || quotes.length > 0;
 
   return (
-    <div className="self-end max-w-[95%] group/user">
+    <div className="self-end max-w-[95%] group/user" {...anchorProps}>
       {hasBubble && (
         // max-w-full：引用的来源行不换行、长 URL 不降低最小宽度，没有上限时 w-fit 会撑破外层
         <div className="bg-card border border-border px-4 py-3 rounded-2xl w-fit max-w-full ml-auto flex flex-col gap-2">
           {/*
-            * 网页引用（#70）在气泡内、问题上方，与输入框里的结构一致
+            * 引用（网页 #70 / 对话内 #103）在气泡内、问题上方，与输入框里的结构一致
             */}
           {quotes.map((q, i) => (
-            <QuoteBlock key={`quote-${i}`} text={q.text} sourceUrl={q.sourceUrl} sourceTitle={q.sourceTitle} />
+            <QuoteBlock key={`quote-${i}`} text={q.text} sourceUrl={q.sourceUrl} sourceTitle={q.sourceTitle} origin={q.origin} />
           ))}
           {hasText && (
-            <div className="chat-text-body chat-font leading-relaxed whitespace-pre-wrap break-all">
+            // data-message-text：消息正文（历史搜索跳转后只在这里高亮命中词，见 hooks/useMessageFocus.ts）
+            <div data-message-text className="chat-text-body chat-font leading-relaxed whitespace-pre-wrap break-all">
               {bubble}
             </div>
           )}
@@ -197,6 +214,9 @@ export function UserMessageBubble({
 
       {hasAttachments && (
         <div className="flex gap-1.5 flex-wrap items-center justify-end mt-1.5 px-1">
+          {attachments.pages.map((p, i) => (
+            <PageSourceChip key={`page-${i}`} tabId={p.tabId} url={p.url} title={p.title} />
+          ))}
           {attachments.images.map((img, i) => (
             <Badge
               key={`img-${i}`}
@@ -346,6 +366,16 @@ export function CompactionPlaceholder() {
   );
 }
 
+/** 发送 / 重试 / 编辑在等备份恢复结束时的占位消息（issue #101）：同压缩占位的外壳，期间点停止
+ *  会取消这一轮、不再发出。 */
+export function RestoreWaitPlaceholder() {
+  return (
+    <AgentMessage>
+      <span className="text-xs italic text-muted-foreground/80">{t('chat.restoreWait.status')}</span>
+    </AgentMessage>
+  );
+}
+
 /* ─── Agent Message ─── */
 
 /**
@@ -381,6 +411,8 @@ function extractSpeakText(el: HTMLElement | null): string {
     const container = pre.parentElement ?? pre;
     container.replaceWith(document.createTextNode(`${period}${notice}${period}`));
   }
+  // 网页原文引用的上标编号（#109）念出来只是一串孤立的数字，直接去掉；文字不是编号的引用链接照常朗读。
+  for (const badge of Array.from(target.querySelectorAll('[data-citation-badge]'))) badge.remove();
   // KaTeX 公式（MathML 输出）：textContent 会把 MathML 结构文本和 annotation
   // 里的 LaTeX 源码各读一遍，念出来是乱码般的重复符号。整体替换成 LaTeX
   // 源码——朗读出来至少是可理解的公式描述。
@@ -401,9 +433,12 @@ export function AgentMessage({
   onRetry,
   onFork,
   branch,
+  entryId,
 }: {
   children?: ReactNode;
   isStreaming?: boolean;
+  /** 该回复在会话树里的 entry id，渲染为 `data-entry-id`，用途同 UserMessageBubble；流式中未落树时没有。 */
+  entryId?: string;
   showHeader?: boolean;
   /** Meta is rendered as soon as `!isStreaming`; the copy button inside the
    * row is gated on `copyText` (skipped for pure tool-call turns). */
@@ -420,7 +455,7 @@ export function AgentMessage({
   // 朗读按钮惰性读取这个容器的 DOM 文本（见 extractSpeakText），避免提前求值。
   const contentRef = useRef<HTMLDivElement>(null);
   return (
-    <div className={`self-start w-full ${showHeader ? '' : '-mt-1'}`}>
+    <div className={`self-start w-full ${showHeader ? '' : '-mt-1'}`} data-entry-id={entryId}>
       {showHeader && (
         <div className="flex items-center gap-2 mb-2 text-xs text-muted-foreground font-medium">
           <Bot className="size-3.5 text-primary" />
@@ -451,12 +486,29 @@ export function AgentMessage({
 }
 
 /* ─── Agent Text Block (Markdown) ─── */
+
+/**
+ * 点击回复里的网页原文引用（#109）：定位已打开的页面并高亮原文，没开着就新开。页面里找不到原文
+ *（页面已变化 / 不允许注入）时提示用户。模块级函数，引用稳定，不会让 MarkdownRenderer 的 context 抖动。
+ */
+function openCitationFromChat(url: string): void {
+  openCitation(url)
+    .then((result) => {
+      if (result === 'not-found') toast.error(t('errors.citationNotFound'));
+    })
+    .catch((err) => {
+      console.warn('[citation] open failed:', err);
+      toast.error(t('errors.openTabFailed'));
+    });
+}
+
 export function AgentTextBlock({ content, streaming }: { content: string; streaming?: boolean }) {
   // data-speech-content：标记「可朗读的回复正文」，供 extractSpeakText 只读此子树，
   // 从而跳过 thinking / 工具卡片 / 错误提示等同处一个容器下的其它块。
+  // data-message-text：同一块正文，供历史搜索跳转后的命中词高亮使用（hooks/useMessageFocus.ts）。
   return (
-    <div data-speech-content className="chat-text-body chat-font">
-      <MarkdownRenderer content={content} normalizeMath streaming={streaming} />
+    <div data-speech-content data-message-text className="chat-text-body chat-font">
+      <MarkdownRenderer content={content} normalizeMath streaming={streaming} onCitationClick={openCitationFromChat} />
     </div>
   );
 }
